@@ -29,6 +29,14 @@ Every figure comes from the protocol's own record — TVL, 7-day change, trackin
 No protocol name is special-cased anywhere. Protocols whose token already trades are kept out of the
 ranked board and shown at the market's own market cap in the live view.
 
+### The farm plan
+
+Each board row carries a structured seven-step plan (`farm_plan`, with `farm_steps` as the gate's
+string form). Every step states what it costs in dollars and how long it takes; the core step's
+yield band comes from the row's category (an L2 vs Solana vs mainnet sets the gas figures, the TVL
+band sets the position size, the age sets the hold window). Spend categories — cover, NFT volume,
+prediction markets — are labeled as spend, not yield. No protocol name appears in any template.
+
 ## Layout
 
 - `main.ts` — the program: parse, score, gate-check, write board + data + dossier
@@ -38,7 +46,7 @@ ranked board and shown at the market's own market cap in the live view.
 
 ## Screenshots
 
-Three 1280×720 JPEGs in `screenshots/`: the board, a protocol's detail view, a filtered view.
+Three 1440×810 JPEGs in `screenshots/`: the board, a protocol's detail view, a filtered view.
 The dashboard accepts `?shot=board|detail|filtered` for deterministic capture.
 
 ## License
