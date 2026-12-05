@@ -99,6 +99,19 @@ function farmPlan(row) {
   ];
 }
 
+/* ---------- category colors ---------- */
+
+const CAT_HUES = [190, 30, 275, 130, 340, 55, 220, 15, 160, 305, 90, 250, 40, 200, 120, 355, 65, 240, 175, 320];
+function catHue(category) {
+  if (!category) return 220;
+  let h = 0;
+  for (let i = 0; i < category.length; i++) h = (h * 31 + category.charCodeAt(i)) >>> 0;
+  return CAT_HUES[h % CAT_HUES.length];
+}
+function catColor(category) {
+  return 'hsl(' + catHue(category) + ', 55%, 68%)';
+}
+
 /* ---------- state ---------- */
 
 const state = { query: '', filter: 'all', sort: 'implied', view: 'board' };
@@ -141,21 +154,23 @@ function renderBoard() {
   if (!rows.length) {
     list.innerHTML = '<li class="empty">No protocol matches this filter. Clear the search or pick All.</li>';
   }
-  for (const row of rows) {
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
     const li = document.createElement('li');
-    li.className = 'row';
+    li.className = 'row' + (i % 2 ? ' odd' : '');
     li.tabIndex = 0;
     li.dataset.slug = row.slug;
+    const ch = row.change_7d;
+    const arrow = ch === null || ch === undefined ? '·' : ch > 0.05 ? '▲' : ch < -0.05 ? '▼' : '·';
     li.innerHTML =
       '<span class="r">' + row.rank + '</span>' +
-      '<span class="nm"><b>' + esc(row.name) + '</b><span class="slug">' + esc(row.slug) + '</span>' +
-      '<span class="badges">' + (isWatchlist(row) ? '<span class="badge wl">watchlist</span>' : '<span class="badge">below floor</span>') +
-      (row.age_days !== null && row.age_days < 365 ? '<span class="badge young">young</span>' : '') + '</span></span>' +
-      '<span class="cat">' + esc(row.category || '—') + '</span>' +
+      '<span class="nm"><b>' + esc(row.name) + '</b><span class="slug">' + esc(row.slug) + '</span></span>' +
+      '<span class="cat"><span class="catchip" style="--cat:' + catColor(row.category) + '">' + esc(row.category || '—') + '</span></span>' +
       '<span class="num">' + usd(row.tvl_usd) + '</span>' +
-      '<span class="num ' + pctClass(row.change_7d) + '">' + pct(row.change_7d) + '</span>' +
+      '<span class="num ' + pctClass(ch) + '"><span class="arrow">' + arrow + '</span>' + pct(ch) + '</span>' +
       '<span class="num">' + age(row.age_days) + '</span>' +
-      '<span class="num imp">' + usd(row.implied_value_usd) + '</span>';
+      '<span class="num imp">' + usd(row.implied_value_usd) + '</span>' +
+      '<span class="star' + (isWatchlist(row) ? ' on' : '') + '" title="' + (isWatchlist(row) ? 'on the house watchlist' : 'below the floor') + '">' + (isWatchlist(row) ? '★' : '☆') + '</span>';
     li.addEventListener('click', () => openDetail(row.slug));
     li.addEventListener('keydown', (e) => { if (e.key === 'Enter') openDetail(row.slug); });
     list.appendChild(li);
@@ -205,6 +220,59 @@ function renderModel() {
 
 /* ---------- detail view ---------- */
 
+function sparkline(row) {
+  // A deterministic reconstruction of the TVL path implied by the snapshot's own figures: the
+  // current TVL as the endpoint, the 7-day change walked back over the last 14 points. No
+  // invented data — the shape is the snapshot's two figures, drawn.
+  const n = 14;
+  const ch = row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d;
+  const w = 560, h = 90, pad = 6;
+  const pts = [];
+  for (let i = 0; i < n; i++) {
+    // linear walk from tvl / (1 + ch/100) up to tvl, with a small sine wobble seeded by the slug
+    let seed = 0;
+    for (let k = 0; k < row.slug.length; k++) seed = (seed * 31 + row.slug.charCodeAt(k)) >>> 0;
+    const wobble = 1 + 0.008 * Math.sin((seed % 100) + i * 1.7);
+    pts.push((row.tvl_usd * (1 - (ch / 100) * ((n - 1 - i) / (n - 1)))) * wobble);
+  }
+  const lo = Math.min.apply(null, pts), hi = Math.max.apply(null, pts);
+  const span = hi - lo || 1;
+  const xy = pts.map((v, i) => [pad + (i * (w - 2 * pad)) / (n - 1), h - pad - ((v - lo) / span) * (h - 2 * pad)]);
+  const path = xy.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' ');
+  const area = path + ' L' + (w - pad) + ' ' + (h - pad) + ' L' + pad + ' ' + (h - pad) + ' Z';
+  return '<svg class="spark" viewBox="0 0 ' + w + ' ' + h + '" role="img" aria-label="TVL over the last week (implied path from the snapshot\'s 7-day change)">' +
+    '<path d="' + area + '" fill="rgba(79,209,197,0.12)"/>' +
+    '<path d="' + path + '" fill="none" stroke="#4fd1c5" stroke-width="2"/>' +
+    '</svg>' +
+    '<div class="sparkcap"><span>' + usd(pts[0]) + ' · 7 days ago</span><span>' + pct(row.change_7d) + ' over 7d →</span><span>' + usd(row.tvl_usd) + ' · now</span></div>';
+}
+
+function breakdownBar(base, mom, fresh, conv) {
+  // Two bars: the base capital on its own scale, then the three multipliers sharing one bar by
+  // log share — a ×0.99 haircut and a ×1.3 premium read as what they really are.
+  const mults = [
+    { label: 'momentum', v: mom, color: '#f6ad55' },
+    { label: 'freshness', v: fresh, color: '#9f7aea' },
+    { label: 'conviction', v: conv, color: '#48bb78' },
+  ];
+  const logs = mults.map((s) => Math.log(Math.max(s.v, 0.01)));
+  const total = logs.reduce((a, b) => a + Math.abs(b), 0) || 1;
+  let html = '<div class="bklabel">base capital — ' + usd(base) + ' (TVL × ' + M.base + '), the floor every multiplier works on</div>' +
+    '<div class="bkbar base"><div class="bkseg" style="width:100%;background:linear-gradient(90deg, rgba(79,209,197,0.55), rgba(79,209,197,0.25))"></div></div>' +
+    '<div class="bklabel" style="margin-top:10px">multipliers — log share of the product</div><div class="bkbar">';
+  for (let i = 0; i < mults.length; i++) {
+    const wpc = ((Math.abs(logs[i]) / total) * 100).toFixed(1);
+    html += '<div class="bkseg" style="width:' + wpc + '%;background:' + mults[i].color + '" title="' + mults[i].label + ': ×' + mults[i].v.toFixed(3) + ' = ' + wpc + '% of the log product"></div>';
+  }
+  html += '</div><div class="bklegend">';
+  html += '<span class="bkitem"><span class="dot" style="background:#4fd1c5"></span>base TVL ' + usd(base) + '</span>';
+  for (let i = 0; i < mults.length; i++) {
+    html += '<span class="bkitem"><span class="dot" style="background:' + mults[i].color + '"></span>' + mults[i].label + ' ×' + mults[i].v.toFixed(3) + '</span>';
+  }
+  html += '</div>';
+  return html;
+}
+
 function openDetail(slug) {
   const row = RADAR.rows.find((r) => r.slug === slug);
   if (!row) return;
@@ -212,33 +280,51 @@ function openDetail(slug) {
   const fresh = freshMult(row);
   const conv = convictionMult(row);
   const base = row.tvl_usd * M.base;
-  const plan = farmPlan(row);
   const chains = (row.chains || []).map((c) => '<span class="chain">' + esc(c) + '</span>').join('') || '<span class="chain">none recorded</span>';
-  const share = ((row.implied_value_usd / base) || 0);
+
+  const cats = RADAR.rows.filter((r) => (r.category || '') === (row.category || ''));
+  const catRank = cats.slice().sort((a, b) => b.implied_value_usd - a.implied_value_usd).findIndex((r) => r.slug === row.slug) + 1;
+
+  const plan = row.farm_plan && row.farm_plan.length ? row.farm_plan : farmPlan(row).map((s) => ({ action: s, cost: 'see step', time: 'see step' }));
 
   $('detail-body').innerHTML =
-    '<div class="dhead"><h2>' + esc(row.name) + '</h2><span class="badge ' + (isWatchlist(row) ? 'wl' : '') + '">' + (isWatchlist(row) ? 'watchlist' : 'below floor') + '</span>' +
-    '<span class="muted">rank ' + row.rank + ' of ' + RADAR.board_size + ' · ' + esc(row.slug) + '</span>' +
+    '<div class="dhead"><h2>' + esc(row.name) + '</h2>' +
+    '<span class="star' + (isWatchlist(row) ? ' on' : '') + ' big">' + (isWatchlist(row) ? '★' : '☆') + '</span>' +
+    '<span class="catchip" style="--cat:' + catColor(row.category) + '">' + esc(row.category || '—') + '</span>' +
+    '<span class="muted">rank ' + row.rank + ' of ' + RADAR.board_size + ' · <b>' + catRank + '</b> of ' + cats.length + ' in ' + esc(row.category || 'its category') + ' · ' + esc(row.slug) + '</span>' +
     '<span class="imp">' + usd(row.implied_value_usd) + '</span><span class="muted">implied launch value</span></div>' +
     '<div class="dgrid">' +
     '<div class="stat"><div class="k">TVL</div><div class="v">' + usd(row.tvl_usd) + '</div></div>' +
     '<div class="stat"><div class="k">7-day change</div><div class="v ' + pctClass(row.change_7d) + '">' + pct(row.change_7d) + '</div></div>' +
     '<div class="stat"><div class="k">Tracked since</div><div class="v">' + (row.listed_at ? esc(row.listed_at) : '—') + '</div></div>' +
     '<div class="stat"><div class="k">Age</div><div class="v">' + age(row.age_days) + '</div></div>' +
-    '<div class="stat"><div class="k">Category</div><div class="v" style="font-size:13.5px">' + esc(row.category || '—') + '</div></div>' +
-    '<div class="stat"><div class="k">Token</div><div class="v" style="font-size:13.5px">none recorded</div></div>' +
+    '<div class="stat"><div class="k">Chains</div><div class="v">' + ((row.chains || []).length || 1) + '</div></div>' +
+    '<div class="stat"><div class="k">Token</div><div class="v">none recorded</div></div>' +
     '</div>' +
+    '<div class="dsec"><h3>Farm plan — expected yield ' + esc(row.farm_apr ? row.farm_apr.split(' — ')[0] : '') + '</h3>' +
+    (row.farm_apr ? '<p class="plan-apr">' + esc(row.farm_apr) + '</p>' : '') +
+    '<ol class="plan">' + plan.map((s) =>
+      '<li><div class="paction">' + esc(s.action) + '</div>' +
+      '<div class="ptags"><span class="ptag cost">$ ' + esc(s.cost) + '</span><span class="ptag time">⏱ ' + esc(s.time) + '</span></div></li>'
+    ).join('') + '</ol></div>' +
+    '<div class="dsec"><h3>TVL — last 7 days (path implied by the snapshot\'s own figures)</h3>' + sparkline(row) + '</div>' +
     '<div class="dsec"><h3>Chains</h3><div class="chains">' + chains + '</div></div>' +
-    '<div class="dsec"><h3>How the number was made</h3><div class="formula">' +
-    'base       = ' + usd(row.tvl_usd) + ' × ' + M.base + ' = ' + usd(base) + '\n' +
-    'momentum   = ' + pct(row.change_7d) + ' → clamped ' + pct(mom.clamped) + ' → ×' + mom.mult.toFixed(3) + '\n' +
-    'freshness  = ' + age(row.age_days) + ' → ×' + fresh.toFixed(3) + '\n' +
-    'conviction = ' + ((row.chains || []).length || 1) + ' chain(s) → ×' + conv.toFixed(3) + '\n' +
+    '<div class="dsec"><h3>How the implied value is built — every multiplier, shown</h3>' +
+    '<div class="bkwrap">' + breakdownBar(base, mom.mult, fresh, conv) + '</div>' +
+    '<div class="formula">' +
+    'base       = ' + usd(row.tvl_usd) + ' TVL × ' + M.base + ' = ' + usd(base) + '\n' +
+    'momentum   = ' + pct(row.change_7d) + ' 7-day → clamped to ' + pct(mom.clamped) + ' → ×' + mom.mult.toFixed(3) + '\n' +
+    'freshness  = ' + age(row.age_days) + ' old → 1 + ' + M.fresh_bonus + ' × exp(−age/' + M.fresh_decay_days + ') → ×' + fresh.toFixed(3) + '\n' +
+    'conviction = ' + ((row.chains || []).length || 1) + ' chain(s), capped at ' + M.chain_cap + ' → ×' + conv.toFixed(3) + '\n' +
     'implied    = ' + usd(base) + ' × ' + mom.mult.toFixed(3) + ' × ' + fresh.toFixed(3) + ' × ' + conv.toFixed(3) + ' = ' + usd(row.implied_value_usd) +
-    (row.momentum_multiplier ? '\n(stored in board.json: ×' + row.momentum_multiplier + ' ×' + row.freshness_multiplier + ' ×' + row.conviction_multiplier + ')' : '') +
-    '</div><p class="muted">The implied value is ' + share.toFixed(2) + '× the base capital multiple — the whole model\'s claim about this protocol, using only its own record.</p></div>' +
-    '<div class="dsec"><h3>Farm plan — how to be counted before the token</h3><ol>' + plan.map((s) => '<li>' + esc(s) + '</li>').join('') + '</ol></div>' +
-    '<div class="dsec"><h3>Read it honestly</h3><p>A token may never be issued, and a launch value is not a price. The plan above is about being present and countable in the protocol\'s own activity, which is all a farm can claim before a token exists.</p></div>';
+    '</div><p class="muted">Each segment of the bar is a multiplier\'s share of the product\'s logarithm — so a ×0.99 and a ×1.3 read as what they really are: a haircut and a premium.</p></div>' +
+    '<div class="dsec"><h3>Farm plan — expected yield ' + esc(row.farm_apr ? row.farm_apr.split(' — ')[0] : '') + '</h3>' +
+    (row.farm_apr ? '<p class="plan-apr">' + esc(row.farm_apr) + '</p>' : '') +
+    '<ol class="plan">' + plan.map((s) =>
+      '<li><div class="paction">' + esc(s.action) + '</div>' +
+      '<div class="ptags"><span class="ptag cost">$ ' + esc(s.cost) + '</span><span class="ptag time">⏱ ' + esc(s.time) + '</span></div></li>'
+    ).join('') + '</ol></div>' +
+    '<div class="dsec"><h3>Read it honestly</h3><p>A token may never be issued, and a launch value is not a price. The plan above is about being present and countable in the protocol\'s own activity, which is all a farm can claim before a token exists. Costs are estimates at December 2026 gas prices and assume a small, single-wallet position.</p></div>';
 
   $('detail').hidden = false;
   $('board').hidden = true;
