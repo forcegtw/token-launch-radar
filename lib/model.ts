@@ -75,7 +75,7 @@ export const EARLY_ROWS = 150;
 /** Live-token protocols shown in the dashboard's live view, by market cap. */
 export const LIVE_ROWS = 30;
 
-/** A farm step as the board stores it: one string a reader can act on. */
+/** One farm step as the board stores it: a structured step a reader can act on. */
 export interface FarmStep {
   action: string;
   cost: string;
@@ -105,6 +105,10 @@ export interface BoardRow {
     freshness_multiplier: number;
     conviction_multiplier: number;
   };
+  /** The plan as structured steps: the dashboard renders these directly. */
+  farm_plan: FarmStep[];
+  /** The plan's expected yield band, derived from the category and the record's own TVL. */
+  farm_apr: string;
   farm_steps: string[];
 }
 
@@ -124,6 +128,10 @@ export interface RadarRow {
   momentum_multiplier: number;
   freshness_multiplier: number;
   conviction_multiplier: number;
+  /** The plan's expected yield band, for the detail view. */
+  farm_apr: string;
+  /** The plan as structured steps: action, what it costs, how long it takes. */
+  farm_plan: FarmStep[];
   /** Whether the house's watchlist kept this protocol: the board's floor, not a ceiling. */
   watchlist: boolean;
 }
@@ -248,6 +256,8 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       freshness_multiplier: round4(s.freshMult),
       conviction_multiplier: round4(s.convictionMult),
     },
+    farm_plan: farmSteps(s.p, s.age),
+    farm_apr: actionFor(s.p, capitalFor(s.p), chainOf(s.p)).apr,
     farm_steps: farmSteps(s.p, s.age).map(stepText),
   }));
 }
@@ -267,6 +277,16 @@ function chainOf(p: SnapshotProtocol): string {
   return p.chains.length > 0 ? p.chains[0]! : 'its main chain';
 }
 
+/** Gas context the chain implies: an L2 rolls up cheap, settlement and majors cost more. */
+function gasNote(chain: string): string {
+  const c = chain.toLowerCase();
+  if (c.includes('arbitrum') || c.includes('optimism') || c.includes('base') || c.includes('polygon') || c.includes('zksync') || c.includes('linea') || c.includes('scroll') || c.includes('unichain') || c.includes('blast') || c.includes('mode') || c.includes('mantle')) {
+    return 'an L2, so gas is cents';
+  }
+  if (c.includes('solana')) return 'on Solana, gas is fractions of a cent';
+  return 'a mainnet, so gas runs $2-8 per transaction';
+}
+
 /** Position size the plan suggests, scaled by the capital already committed to the protocol. */
 function capitalFor(p: SnapshotProtocol): number {
   if (p.tvl_usd >= 5_000_000_000) return 300;
@@ -283,60 +303,112 @@ function holdDaysFor(age: number | null): number {
   return 30;
 }
 
-/** The category's core action, in words a reader can follow without guessing. */
-function actionFor(p: SnapshotProtocol, capital: number, chain: string): string {
+/** The category's core action and its yield band, in words a reader can follow without guessing. */
+function actionFor(p: SnapshotProtocol, capital: number, chain: string): { action: string; apr: string } {
   const c = (p.category ?? '').toLowerCase();
   const n = p.name;
-  if (c.includes('liquid restak') || c.includes('restak')) return `Restake $${capital} of the chain's liquid staking receipt through ${n} on ${chain} and keep the restaked receipt.`;
-  if (c.includes('liquid stak') || c.includes('staking')) return `Stake $${capital} of the chain's native asset with ${n} on ${chain} and keep the liquid receipt.`;
-  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral') || c.includes('credit')) return `Supply $${capital} of USDC to ${n} on ${chain} and leave the deposit untouched.`;
-  if (c.includes('dex') || c.includes('liquidity') || c.includes('yield') || c.includes('leveraged farm')) return `Add $${capital} of liquidity to ${n}'s deepest pool on ${chain} and hold the LP position.`;
-  if (c.includes('perp') || c.includes('derivative') || c.includes('option')) return `Deposit $${capital} of USDC as margin on ${n} and open one small, hedged position.`;
-  if (c.includes('bridge')) return `Bridge $${capital} of USDC to ${chain} through ${n} and put the funds to work in that chain's apps.`;
-  if (c.includes('rwa') || c.includes('real world')) return `Mint $${capital} of ${n}'s tokenized yield asset on ${chain} and hold it to accrue yield.`;
-  if (c.includes('stable')) return `Mint or deposit $${capital} of the stable asset through ${n} on ${chain} and hold the receipt.`;
-  if (c.includes('insurance') || c.includes('cover')) return `Buy $${capital} of cover from ${n} on ${chain} and keep the policy to its term.`;
-  if (c.includes('prediction') || c.includes('betting')) return `Fund $${capital} on ${n} and take one position in its deepest market.`;
-  if (c.includes('vault') || c.includes('curator') || c.includes('allocator')) return `Deposit $${capital} into a ${n} vault on ${chain} and hold the vault shares.`;
-  if (c.includes('nft') || c.includes('collect')) return `Use $${capital} of volume on ${n}'s marketplace on ${chain}, one trade a week.`;
-  return `Deposit $${capital} of USDC into ${n} on ${chain} and keep the position open.`;
+  const apr = (lo: number, hi: number, note: string): string => `${lo}-${hi}% — ${note}`;
+  if (c.includes('liquid restak') || c.includes('restak')) {
+    return { action: `Restake $${capital} of the chain's liquid staking receipt through ${n} on ${chain} and keep the restaked receipt.`, apr: apr(3, 8, 'restaked ETH yields plus a share of whatever AVS rewards the operator routes; check the receipt\'s live rate before depositing') };
+  }
+  if (c.includes('liquid stak') || c.includes('staking')) {
+    return { action: `Stake $${capital} of the chain's native asset with ${n} on ${chain} and keep the liquid receipt.`, apr: apr(3, 7, 'the chain\'s own staking rate, minus the protocol\'s fee; the receipt also accrues MEV and tip share on most chains') };
+  }
+  if (c.includes('lend') || c.includes('cdp') || c.includes('collateral') || c.includes('credit')) {
+    return { action: `Supply $${capital} of USDC to ${n} on ${chain} and leave the deposit untouched — no borrow, no loop.`, apr: apr(2, 9, 'stablecoin supply rates on established markets; a fresh, less-used market can pay more but carries more tail risk') };
+  }
+  if (c.includes('dex') || c.includes('liquidity') || c.includes('leveraged farm')) {
+    return { action: `Add $${capital} of liquidity to ${n}'s deepest pool on ${chain} and hold the LP position — deposit both sides, do not chase the newest pool.`, apr: apr(10, 40, 'pool fees on the deepest pair; wide range on a stable pair, tighter range on a volatile one, and expect some impermanent loss in the band') };
+  }
+  if (c.includes('yield')) {
+    return { action: `Deposit $${capital} into ${n}'s highest-TVL vault on ${chain} and hold the vault shares through at least one full epoch.`, apr: apr(6, 18, 'auto-compounded strategies; the quoted APR decays as more capital enters, so read the live rate, not the banner') };
+  }
+  if (c.includes('perp') || c.includes('derivative') || c.includes('option')) {
+    return { action: `Deposit $${capital} of USDC as margin on ${n}, open one small position, and keep it hedged or at a size you would hold anyway.`, apr: apr(4, 15, 'maker rebates and liquidity-provider share; trading volume rewards are the point, not PnL, so never lever up for them') };
+  }
+  if (c.includes('bridge')) {
+    return { action: `Bridge $${capital} of USDC to ${chain} through ${n} and put the funds to work in that chain's apps.`, apr: apr(0, 3, 'bridging itself earns nothing — the yield comes from what the funds do on the destination chain afterwards') };
+  }
+  if (c.includes('rwa') || c.includes('real world')) {
+    return { action: `Mint $${capital} of ${n}'s tokenized yield asset on ${chain} and hold it to accrue yield.`, apr: apr(4, 9, 'T-bill and private-credit style yields; some assets gate on KYC, so check eligibility before committing capital') };
+  }
+  if (c.includes('stable')) {
+    return { action: `Mint or deposit $${capital} of the stable asset through ${n} on ${chain} and hold the receipt.`, apr: apr(4, 12, 'stablecoin savings or savings-like rates; depeg risk is the real cost, so size accordingly') };
+  }
+  if (c.includes('insurance') || c.includes('cover')) {
+    return { action: `Buy $${capital} of cover from ${n} on ${chain} and keep the policy to its full term.`, apr: apr(-100, 2, 'this is a cost position, not a yield: you pay premium to be an active user, which is exactly what a points program counts') };
+  }
+  if (c.includes('prediction') || c.includes('betting')) {
+    return { action: `Fund $${capital} on ${n} and take one position in its deepest, most liquid market each week.`, apr: apr(-100, 5, 'treat the stake as a marketing cost: trade small, trade often, and expect the volume count, not the winnings, to matter') };
+  }
+  if (c.includes('vault') || c.includes('curator') || c.includes('allocator')) {
+    return { action: `Deposit $${capital} into a ${n}-curated vault on ${chain} and hold the vault shares.`, apr: apr(5, 14, 'the underlying strategy\'s rate minus curator and platform fees; curated vaults trade some yield for reviewed risk') };
+  }
+  if (c.includes('nft') || c.includes('collect')) {
+    return { action: `Do $${capital} of volume on ${n}'s marketplace on ${chain}, spread as one trade a week over the hold period.`, apr: apr(-100, 1, 'volume farming is a spend, not an investment: buy items you would keep and expect most of the outlay back only if airdrops land') };
+  }
+  if (c.includes('chain') || c.includes('infrastructure')) {
+    return { action: `Bridge $${capital} to ${chain} and transact weekly on ${n}'s chain — a swap, a mint, a contract call — so the wallet shows real usage.`, apr: apr(0, 2, 'chain activity earns no yield; the return is the airdrop the points or activity record may earn') };
+  }
+  return { action: `Deposit $${capital} of USDC into ${n} on ${chain} and keep the position open.`, apr: apr(2, 10, 'the app\'s displayed rate if it shows one; an unknown-category protocol should be verified by hand before size goes up') };
+}
+
+/** Whether the category's plan is a spend (cover, NFT, prediction) rather than a yield position. */
+function isSpendPlan(category: string | null): boolean {
+  const c = (category ?? '').toLowerCase();
+  return c.includes('insurance') || c.includes('cover') || c.includes('nft') || c.includes('collect') || c.includes('prediction') || c.includes('betting');
 }
 
 /**
- * A farm plan: six steps derived from the record's own category, chains, TVL and age. The steps cover
- * wallet hygiene, the core position, weekly activity, holding time, claim safety and record keeping.
+ * A farm plan: ordered steps derived from the record's own category, chains, TVL and age. Every
+ * step carries a dollar cost and a time cost, and the core step names a yield band. No hand-written
+ * list of protocol names anywhere.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
-  const action = actionFor(p, capital, chain);
+  const gas = gasNote(chain);
+  const spend = isSpendPlan(p.category);
+  const weeklyGas = chain.toLowerCase().includes('solana') ? 'under $0.10' : gas.startsWith('an L2') ? '$0.10-0.50' : '$2-4';
+  const weeklyMin = p.category !== null && (p.category.toLowerCase().includes('nft') || p.category.toLowerCase().includes('collect') || p.category.toLowerCase().includes('prediction'))
+    ? `$${Math.round(capital / 4)} of volume a week`
+    : 'one deposit, swap, borrow or vote';
   return [
     {
       action: `Open a dedicated wallet for ${p.name} that holds only farming funds, seed phrase kept offline.`,
-      cost: 'under $3 of gas for setup',
-      time: '5 minutes',
+      cost: `under $3 of gas to fund it (${gas})`,
+      time: '10 minutes, once',
     },
-    { action, cost: `$${capital} of capital, about $${capital >= 200 ? 10 : 5} of gas`, time: '15 minutes' },
     {
-      action: `Make one real action each week on ${p.name} — a deposit, a swap, a borrow or a vote — so the wallet stays active.`,
-      cost: 'about $2 of gas a week',
+      action: `Bridge $${capital} of USDC to ${chain} if the funds are not already there.`,
+      cost: spend ? 'included in the capital' : `$${capital} of capital; bridge fee ~0.05-0.1% (about $${Math.max(1, Math.round(capital * 0.001))}) plus ${gas}`,
+      time: '15-30 minutes including confirmations',
+    },
+    {
+      action: actionFor(p, capital, chain).action,
+      cost: spend ? `$${capital} committed as spend` : `$${capital} of capital, ~$${gas.startsWith('an L2') ? '1-2' : '5-10'} of gas for the deposit`,
+      time: '15 minutes',
+    },
+    {
+      action: `Make ${weeklyMin} on ${p.name} every week so the wallet stays active in any activity snapshot.`,
+      cost: `about ${weeklyGas} of gas a week`,
       time: '10 minutes a week',
     },
     {
       action: `Hold the position at least ${hold} days so the wallet appears in more than one activity snapshot.`,
-      cost: `the $${capital} stays deployed`,
-      time: `${hold} days`,
+      cost: spend ? `the $${capital} is at risk for ${hold} days` : `the $${capital} stays deployed ${hold} days`,
+      time: `${hold} days, passive`,
     },
     {
-      action: `Before withdrawing, claim or register only from pages ${p.name} itself publishes, and pay nothing to claim.`,
-      cost: 'no fee, and never pay to claim',
-      time: '10 minutes',
+      action: `Claim rewards or points only from pages ${p.name} itself publishes, and never pay anything to claim.`,
+      cost: 'no fee — a claim that charges you is a scam',
+      time: '10 minutes per claim',
     },
     {
-      action: `Log the wallet, dates and every transaction so the position can be repeated or unwound on demand.`,
+      action: `Log the wallet, the dates and every transaction hash so the position can be repeated or unwound on demand.`,
       cost: 'nothing but the log',
-      time: '5 minutes',
+      time: '5 minutes to start, 2 minutes a week',
     },
   ];
 }
@@ -375,6 +447,8 @@ export function radarRow(row: BoardRow, watchlist: Set<string>): RadarRow {
     momentum_multiplier: row.model.momentum_multiplier,
     freshness_multiplier: row.model.freshness_multiplier,
     conviction_multiplier: row.model.conviction_multiplier,
+    farm_apr: row.farm_apr,
+    farm_plan: row.farm_plan,
     watchlist: watchlist.has(row.slug),
   };
 }
